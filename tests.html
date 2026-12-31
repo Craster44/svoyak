@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>СВОЯК — юнит-тесты game.js</title>
+<style>
+  body { background:#0d0e17; color:#eef0ff; font-family: system-ui, sans-serif; padding: 24px; }
+  h1 { font-size: 22px; }
+  .pass { color:#8ef6a0; }
+  .fail { color:#ff6b81; font-weight:700; }
+  pre { white-space: pre-wrap; }
+  .summary { margin-top: 20px; font-size: 20px; font-weight: 700; }
+</style>
+</head>
+<body>
+<h1>Юнит-тесты СВОЯК (game.js)</h1>
+<div id="out"></div>
+<div class="summary" id="summary"></div>
+
+<script src="game.js"></script>
+<script>
+(function () {
+  'use strict';
+  var out = document.getElementById('out');
+  var passed = 0, failed = 0;
+  var logs = [];
+
+  function log(ok, name, extra) {
+    if (ok) { passed++; logs.push('<span class="pass">✔ ' + name + '</span>'); }
+    else { failed++; logs.push('<span class="fail">✘ ' + name + (extra ? ' — ' + extra : '') + '</span>'); }
+  }
+  function eq(a, b, name) { log(a === b, name, 'получено ' + JSON.stringify(a) + ', ожидалось ' + JSON.stringify(b)); }
+
+  /* ---- мини-конфиг и контент для тестов ---- */
+  function makeConfig() {
+    return {
+      players: { min: 2, max: 10, nickMax: 12 },
+      modifiers: {
+        perRoundMin: 3, perRoundMax: 4,
+        list: [
+          { id: 'plusMinus', name: 'Плюс на минус', desc: '', minRound: 2, maxPerGame: 2, maxPerRound: 1 },
+          { id: 'anyPoints', name: 'Любое количество баллов', desc: '', minRound: 1, maxPerGame: 99, maxPerRound: 1 },
+          { id: 'approxAnswer', name: 'Приблизительный ответ', desc: '', minRound: 1, maxPerGame: 99, maxPerRound: 1 },
+          { id: 'giveAway', name: 'Отдать свой вопрос', desc: '', minRound: 1, maxPerGame: 99, maxPerRound: 1 },
+          { id: 'take2000', name: 'Забрать 2 000', desc: '', minRound: 2, maxPerGame: 99, maxPerRound: 1 },
+          { id: 'fine', name: 'Штраф', desc: '', minRound: 2, maxPerGame: 99, maxPerRound: 1, fineValues: [500, 1000] }
+        ]
+      },
+      casino: { vabankCap: 3000, vabankFixed: 1000 },
+      final: { minWager: 1, maxWager: 5000 },
+      limits: { anyPointsFallback: 1000, takeAmount: 2000 }
+    };
+  }
+
+  function q(value, extra) {
+    var o = { value: value, type: 'text', text: 'Вопрос ' + value, answer: 'Ответ ' + value };
+    if (extra) Object.keys(extra).forEach(function (k) { o[k] = extra[k]; });
+    return o;
+  }
+
+  function makeContent() {
+    var rounds = [];
+    for (var r = 0; r < 3; r++) {
+      var themes = [];
+      for (var t = 0; t < 5; t++) {
+        var qs = [];
+        for (var i = 0; i < 5; i++) {
+          var value = [200, 400, 600, 800, 1000][i] * (r + 1);
+          qs.push(q(value));
+        }
+        themes.push({ name: 'Тема ' + t, questions: qs });
+      }
+      // тема 4 в раунде 1 — казино
+      if (r === 0) {
+        themes[4].questions = [
+          { value: 200, type: 'casino' }, { value: 400, type: 'casino' },
+          { value: 600, type: 'casino' }, { value: 800, type: 'casino' },
+          { value: 1000, type: 'vabank' }
+        ];
+      }
+      rounds.push({ name: 'Раунд ' + (r + 1), values: [200, 400, 600, 800, 1000], themes: themes });
+    }
+    return {
+      title: 'Тест',
+      final: { text: 'Финал', answer: 'Ответ финала' },
+      rapLines: { '1': { text: 'строка', answer: 'исполнитель' } },
+      rounds: rounds
+    };
+  }
+
+  function newGame() {
+    var st = Game.createState({ room: 'TEST', config: makeConfig(), content: makeContent() });
+    Game.addPlayer(st, 'Аня', 't1');
+    Game.addPlayer(st, 'Боря', 't2');
+    Game.addPlayer(st, 'Ваня', 't3');
+    return st;
+  }
+
+  /* ---------- 1. лобби ---------- */
+  (function () {
+    var st = newGame();
+    eq(Game.validateNick(st, 'Аня'), 'Такой никнейм уже занят', 'уникальность никнейма');
+    eq(Game.validateNick(st, ''), 'Введите никнейм', 'пустой никнейм не проходит');
+    eq(Game.validateNick(st, 'СлишкомДлинныйНик'), 'Никнейм — не больше 12 символов', 'лимит длины никнейма');
+    eq(Game.validateNick(st, 'Петя'), null, 'нормальный никнейм принимается');
+    eq(Game.startGame(st).ok, true, 'игра стартует при 3 игроках');
+    eq(st.phase, 'board', 'после старта фаза board');
+    eq(st.players.length, 3, 'трое игроков');
+    eq(st.selectorId !== null, true, 'выбран первый выбирающий');
+  })();
+
+  /* ---------- 2. начисление/списание, блокировка ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    var p1 = st.players[0], p2 = st.players[1], p3 = st.players[2];
+
+    // выбираем первую клетку (без модификатора — подчистим карту)
+    st.modifiers[0] = {};
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    eq(st.phase, 'question', 'открылся вопрос');
+    eq(Game.buzz(st, p1.id).ok, false, 'нельзя жать до открытия ответов');
+
+    Game.openAnswers(st);
+    eq(Game.buzz(st, p1.id).ok, true, 'первый нажавший получает право');
+    eq(Game.buzz(st, p2.id).ok, false, 'второй не может перебить');
+
+    Game.judge(st, false);
+    eq(p1.score, -200, 'неверный ответ списывает номинал');
+    eq(st.lockedIds.indexOf(p1.id) >= 0, true, 'ошибившийся блокируется');
+    eq(st.answerOpen, true, 'кнопка снова открыта для остальных');
+    eq(Game.buzz(st, p1.id).ok, false, 'заблокированный не может жать снова');
+
+    eq(Game.buzz(st, p2.id).ok, true, 'второй игрок жмёт');
+    Game.judge(st, true);
+    eq(p2.score, 200, 'верный ответ начисляет номинал');
+    eq(st.selectorId, p2.id, 'следующую клетку выбирает ответивший верно');
+    eq(st.cellDone, true, 'вопрос закрыт');
+
+    Game.nextCell(st);
+    eq(st.phase, 'board', 'после «Дальше» снова табло');
+  })();
+
+  /* ---------- 3. все ошиблись → выбор у самого бедного ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    st.players[0].score = 500;
+    st.players[1].score = -100;
+    st.players[2].score = 300;
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id); Game.judge(st, false);
+    Game.buzz(st, st.players[1].id); Game.judge(st, false);
+    Game.buzz(st, st.players[2].id); Game.judge(st, false);
+    eq(st.cellDone, true, 'все ошиблись — вопрос закрыт');
+    eq(st.selectorId, st.players[1].id, 'выбирает игрок с наименьшим счётом');
+    Game.nextCell(st);
+    eq(st.phase, 'board', 'возврат на табло');
+  })();
+
+  /* ---------- 4. пропуск ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    st.players[0].score = 100; st.players[1].score = 50; st.players[2].score = 400;
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    var before = st.players.map(function (p) { return p.score; }).join(',');
+    Game.skipQuestion(st);
+    var after = st.players.map(function (p) { return p.score; }).join(',');
+    eq(before, after, 'при пропуске баллы не списываются');
+    eq(st.selectorId, st.players[1].id, 'после пропуска выбирает самый бедный');
+    eq(st.answerShown, true, 'ответ показан');
+  })();
+
+  /* ---------- 5. модификатор «Плюс на минус» ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    st.players[0].score = 700;
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    st.phase = 'modifier';
+    st.modState = { modId: 'plusMinus', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id);
+    eq(st.players[0].score, -700, 'плюс на минус меняет знак счёта');
+    eq(st.modState.stage, 'done', 'модификатор завершён');
+  })();
+
+  /* ---------- 6. ограничения на «Плюс на минус» ---------- */
+  (function () {
+    // Раунд 1 — не выпадает вообще (при любом сиде)
+    var okR1 = true;
+    for (var s = 0; s < 200; s++) {
+      var st = newGame();
+      Game.startGame(st);
+      var map = st.modifiers[0] || {};
+      Object.keys(map).forEach(function (c) { if (map[c] === 'plusMinus') okR1 = false; });
+    }
+    eq(okR1, true, 'в раунде 1 «Плюс на минус» не выпадает');
+
+    // За всю игру максимум 2 раза и не больше одного в раунде
+    var okLimit = true;
+    for (var k = 0; k < 200; k++) {
+      var st2 = newGame();
+      Game.startGame(st2);
+      Game.assignModifiers(st2, 1);
+      Game.assignModifiers(st2, 2);
+      var perRound = {}, total = 0;
+      [0, 1, 2].forEach(function (r) {
+        var m = st2.modifiers[r] || {};
+        perRound[r] = 0;
+        Object.keys(m).forEach(function (c) {
+          if (m[c] === 'plusMinus') { perRound[r]++; total++; }
+        });
+        if (perRound[r] > 1) okLimit = false;
+      });
+      if (total > 2) okLimit = false;
+    }
+    eq(okLimit, true, '«Плюс на минус»: максимум 2 за игру и не больше 1 в раунде');
+
+    // «Забрать 2 000» и «Штраф» — не в раунде 1
+    var okR1b = true;
+    for (var m = 0; m < 200; m++) {
+      var st3 = newGame();
+      Game.startGame(st3);
+      var map3 = st3.modifiers[0] || {};
+      Object.keys(map3).forEach(function (c) {
+        if (map3[c] === 'take2000' || map3[c] === 'fine') okR1b = false;
+      });
+    }
+    eq(okR1b, true, '«Забрать 2 000» и «Штраф» не выпадают в раунде 1');
+
+    // количество модификаторов в раунде 3–4
+    var st4 = newGame();
+    Game.startGame(st4);
+    var cnt = Object.keys(st4.modifiers[0]).length;
+    eq(cnt >= 3 && cnt <= 4, true, 'в раунде 3–4 модификатора');
+  })();
+
+  /* ---------- 7. «Любое количество баллов» ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.players[0].score = 1200; st.players[1].score = 0; st.players[2].score = 0;
+    st.phase = 'modifier';
+    st.modState = { modId: 'anyPoints', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[1].id);
+    eq(st.modState.stage, 'input', 'ожидается ввод суммы');
+    eq(st.modState.data.max, 1200, 'максимум = счёт лидера');
+    var res = Game.applyModifier(st, st.players[1].id, { amount: 99999 });
+    eq(res.amount, 1200, 'сумма ограничена счётом лидера');
+    eq(st.players[1].score, 1200, 'баллы начислены');
+
+    // лидер в минусе → максимум 1000
+    var st2 = newGame();
+    Game.startGame(st2);
+    st2.players.forEach(function (p) { p.score = -500; });
+    eq(Game.maxPoints(st2), 1000, 'если лидер не в плюсе — максимум 1000');
+  })();
+
+  /* ---------- 8. «Отдать свой вопрос» ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    st.phase = 'modifier';
+    st.modState = { modId: 'giveAway', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id);
+    eq(st.modState.stage, 'input', 'игрок должен выбрать соперника');
+    Game.applyModifier(st, st.players[0].id, { targetId: st.players[2].id });
+    eq(st.forcedPlayerId, st.players[2].id, 'выбранный игрок обязан отвечать');
+    st.cell = { id: Game.cellId(0, 0, 0) };
+    st.used[Game.cellId(0, 0, 0)] = true;
+    Game.nextCell(st);
+
+    // следующий обычный вопрос — только выбранный
+    Game.pickCell(st, Game.cellId(0, 0, 1));
+    Game.openAnswers(st);
+    eq(st.buzzedId, st.players[2].id, 'отвечает только выбранный игрок');
+    eq(Game.buzz(st, st.players[0].id).ok, false, 'остальные заблокированы');
+    Game.judge(st, false);
+    eq(st.players[2].score, -400, 'ошибка — теряет номинал вопроса');
+    eq(st.cellDone, true, 'после ошибки вопрос закрыт');
+    eq(st.forcedPlayerId, null, 'после вопроса принуждение снято');
+  })();
+
+  /* ---------- 9. «Забрать 2 000» ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.players[0].score = 100;
+    st.phase = 'modifier';
+    st.modState = { modId: 'take2000', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id);
+    Game.applyModifier(st, st.players[0].id, { targetId: st.players[1].id });
+    eq(st.players[0].score, 2100, 'игроку начислено 2 000');
+    eq(st.players[1].score, -2000, 'у жертвы списано 2 000 (уход в минус разрешён)');
+  })();
+
+  /* ---------- 10. «Штраф» и «Приблизительный ответ» ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.players[0].score = 1000;
+    st.phase = 'modifier';
+    st.modState = { modId: 'fine', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id);
+    var okFine = st.players[0].score === 500 || st.players[0].score === 0;
+    eq(okFine, true, 'штраф списывает 500 или 1000');
+
+    var st2 = newGame();
+    Game.startGame(st2);
+    st2.phase = 'modifier';
+    st2.modState = { modId: 'approxAnswer', stage: 'buzzing', playerId: null, data: null };
+    Game.openAnswers(st2);
+    Game.buzz(st2, st2.players[0].id);
+    eq(st2.players[0].hasApprox, true, 'привилегия «Приблизительный ответ» выдана');
+    var view = Game.viewState(st2, { role: 'board' });
+    eq(view.players[0].approx, true, 'значок привилегии виден на табло');
+    Game.removeApprox(st2, st2.players[0].id);
+    eq(st2.players[0].hasApprox, false, 'ведущий снимает привилегию');
+  })();
+
+  /* ---------- 11. казино ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.selectorId = st.players[0].id;
+    st.players[0].score = 0;
+
+    // Красное, выигрыш
+    Game.pickCell(st, Game.cellId(0, 4, 0)); // 200 casino
+    eq(st.phase, 'casino', 'клетка казино открывает рулетку');
+    var r = Game.spinRoulette(st, st.players[0].id, 'red', function () { return 1 / 37; }); // число 1 — красное
+    eq(r.number, 1, 'выпало 1');
+    eq(r.result, 'win', 'красное угадано');
+    eq(st.players[0].score, 200, '+ номинал при угаданном цвете');
+
+    // Чёрное на красном
+    var st2 = newGame();
+    Game.startGame(st2);
+    st2.selectorId = st2.players[0].id;
+    Game.pickCell(st2, Game.cellId(0, 4, 0));
+    Game.spinRoulette(st2, st2.players[0].id, 'black', function () { return 1 / 37; });
+    eq(st2.players[0].score, -200, '− номинал при неугаданном цвете');
+
+    // Зеро
+    var st3 = newGame();
+    Game.startGame(st3);
+    st3.selectorId = st3.players[0].id;
+    Game.pickCell(st3, Game.cellId(0, 4, 0));
+    var r3 = Game.spinRoulette(st3, st3.players[0].id, 'red', function () { return 0; });
+    eq(r3.number, 0, 'выпало зеро');
+    eq(st3.players[0].score, -400, 'зеро: −2 × номинал');
+
+    // Не тот игрок не может крутить
+    var st4 = newGame();
+    Game.startGame(st4);
+    st4.selectorId = st4.players[0].id;
+    Game.pickCell(st4, Game.cellId(0, 4, 0));
+    eq(Game.spinRoulette(st4, st4.players[1].id, 'red').ok, false, 'крутит только выбирающий клетку игрок');
+
+    // Ва-банк: ставка = счёт, но не больше 3 000
+    var st5 = newGame();
+    Game.startGame(st5);
+    st5.selectorId = st5.players[0].id;
+    st5.players[0].score = 2500;
+    Game.pickCell(st5, Game.cellId(0, 4, 4)); // vabank 1000
+    Game.spinRoulette(st5, st5.players[0].id, 'red', function () { return 1 / 37; });
+    eq(st5.players[0].score, 5000, 'ва-банк: счёт удваивается при победе');
+
+    // Ва-банк при счёте > 3000 — ставка 3000
+    var st6 = newGame();
+    Game.startGame(st6);
+    st6.selectorId = st6.players[0].id;
+    st6.players[0].score = 5000;
+    Game.pickCell(st6, Game.cellId(0, 4, 4));
+    Game.spinRoulette(st6, st6.players[0].id, 'red', function () { return 1 / 37; });
+    eq(st6.players[0].score, 8000, 'ва-банк: ставка ограничена 3 000');
+
+    // Ва-банк при счёте ≤ 0 — фиксированная 1000, уход в минус
+    var st7 = newGame();
+    Game.startGame(st7);
+    st7.selectorId = st7.players[0].id;
+    st7.players[0].score = 0;
+    Game.pickCell(st7, Game.cellId(0, 4, 4));
+    Game.spinRoulette(st7, st7.players[0].id, 'red', function () { return 1 / 37; });
+    eq(st7.players[0].score, 1000, 'ва-банк при счёте 0: выигрыш +1000');
+    eq(Game.vabankStake(st7, st7.players[0]), 1000, 'ставка при счёте ≤ 0 равна 1000');
+
+    // Зеро на ва-банке: −2 × ставка
+    var st8 = newGame();
+    Game.startGame(st8);
+    st8.selectorId = st8.players[0].id;
+    st8.players[0].score = 2000;
+    Game.pickCell(st8, Game.cellId(0, 4, 4));
+    Game.spinRoulette(st8, st8.players[0].id, 'black', function () { return 0; });
+    eq(st8.players[0].score, -2000, 'зеро на ва-банке: −2 × ставка');
+  })();
+
+  /* ---------- 12. финал ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.players[0].score = 1000;
+    st.players[1].score = 0;
+    st.players[2].score = 300;
+    Game.startFinal(st);
+    eq(st.phase, 'final', 'финал начался');
+    eq(st.final.finalistIds.length, 2, 'в финале только игроки со счётом > 0');
+
+    eq(Game.setWager(st, st.players[0].id, 1000).ok, true, 'ставка в пределах счёта');
+    eq(Game.setWager(st, st.players[0].id, 5000).ok, false, 'ставка больше счёта запрещена');
+    eq(Game.setWager(st, st.players[2].id, 300).ok, true, 'вторая ставка принята');
+    eq(Game.setWager(st, st.players[2].id, 0).ok, false, 'ставка 0 запрещена');
+
+    // ставки скрыты от игроков
+    var pv = Game.viewState(st, { role: 'player', playerId: st.players[0].id });
+    eq(pv.final.wagers[st.players[2].id], true, 'чужая ставка скрыта от игрока');
+    var hv = Game.viewState(st, { role: 'host' });
+    eq(hv.final.wagers[st.players[0].id], 1000, 'ведущий видит ставки');
+
+    Game.showFinalQuestion(st);
+    Game.submitFinalAnswer(st, st.players[0].id, '7 февраля');
+    Game.submitFinalAnswer(st, st.players[2].id, '8 марта');
+    Game.openFinalAnswers(st);
+
+    Game.judgeFinal(st, st.players[0].id, true);
+    eq(st.players[0].score, 2000, 'верный финальный ответ: + ставка');
+    Game.judgeFinal(st, st.players[2].id, false);
+    eq(st.players[2].score, 0, 'неверный финальный ответ: − ставка');
+    eq(st.phase, 'results', 'после финала — итоги');
+    eq(st.winnerIds[0], st.players[0].id, 'победитель определён');
+
+    // финал без финалистов
+    var st2 = newGame();
+    Game.startGame(st2);
+    st2.players.forEach(function (p) { p.score = 0; });
+    Game.startFinal(st2);
+    eq(st2.phase, 'results', 'если нет игроков с плюсом — сразу итоги');
+  })();
+
+  /* ---------- 13. отмена и ручная правка ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    Game.openAnswers(st);
+    Game.buzz(st, st.players[0].id);
+    Game.judge(st, true);
+    eq(st.players[0].score, 200, 'начислено 200');
+    Game.undoLastScore(st);
+    eq(st.players[0].score, 0, 'отмена последнего действия со счётом');
+    Game.setScoreManual(st, st.players[1].id, 1234);
+    eq(st.players[1].score, 1234, 'ручное изменение баллов');
+  })();
+
+  /* ---------- 14. скрытие ответа от игроков ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    st.modifiers[0] = {};
+    Game.pickCell(st, Game.cellId(0, 0, 0));
+    var pv = Game.viewState(st, { role: 'player', playerId: st.players[0].id });
+    eq(pv.cell.answer, null, 'игрок не видит ответ до показа');
+    var hv = Game.viewState(st, { role: 'host' });
+    eq(hv.cell.answer, 'Ответ 200', 'ведущий видит ответ сразу');
+    Game.showAnswer(st);
+    var pv2 = Game.viewState(st, { role: 'player', playerId: st.players[0].id });
+    eq(pv2.cell.answer, 'Ответ 200', 'после показа ответ виден всем');
+  })();
+
+  /* ---------- 15. полный прогон раунда и переходы ---------- */
+  (function () {
+    var st = newGame();
+    Game.startGame(st);
+    var guard = 0;
+    while (st.phase !== 'results' && guard < 500) {
+      guard++;
+      if (st.phase === 'board') {
+        var opened = false;
+        var rd = st.content.rounds[st.round];
+        for (var ti = 0; ti < 5 && !opened; ti++) {
+          for (var qi = 0; qi < 5 && !opened; qi++) {
+            var id = Game.cellId(st.round, ti, qi);
+            if (!st.used[id]) { Game.pickCell(st, id); opened = true; }
+          }
+        }
+        if (!opened) break;
+      } else if (st.phase === 'question' || st.phase === 'modifier') {
+        if (st.phase === 'modifier') {
+          if (!st.answerOpen && st.modState.stage === 'buzzing') Game.openAnswers(st);
+          if (st.modState.stage === 'buzzing') Game.buzz(st, st.players[0].id);
+          if (st.modState.stage === 'input') {
+            var d = st.modState.data;
+            Game.applyModifier(st, st.players[0].id, d.kind === 'points' ? { amount: 100 } : { targetId: st.players[1].id });
+          }
+          Game.nextCell(st);
+        } else {
+          if (!st.cellDone) {
+            Game.openAnswers(st);
+            Game.buzz(st, st.players[0].id);
+            Game.judge(st, true);
+          }
+          Game.nextCell(st);
+        }
+      } else if (st.phase === 'casino') {
+        if (st.casino.stage === 'choose') Game.spinRoulette(st, st.casino.playerId, 'red', function () { return 1 / 37; });
+        Game.nextCell(st);
+      } else if (st.phase === 'final') {
+        if (st.final.stage === 'wagers') {
+          st.final.finalistIds.forEach(function (id) {
+            var p = Game.getPlayer(st, id);
+            Game.setWager(st, id, Math.min(p.score, 500));
+          });
+          Game.showFinalQuestion(st);
+        } else if (st.final.stage === 'question') {
+          st.final.finalistIds.forEach(function (id) { Game.submitFinalAnswer(st, id, 'ответ'); });
+          Game.openFinalAnswers(st);
+        } else if (st.final.stage === 'answers' || st.final.stage === 'judging') {
+          st.final.finalistIds.forEach(function (id) {
+            if (st.final.judged[id] === undefined) Game.judgeFinal(st, id, true);
+          });
+        }
+      }
+    }
+    eq(guard < 500, true, 'игра проходится до конца без зацикливания');
+    eq(Object.keys(st.used).length, 75, 'использованы все 75 клеток');
+    eq(st.phase, 'results', 'игра дошла до итогов');
+  })();
+
+  out.innerHTML = '<pre>' + logs.join('\n') + '</pre>';
+  document.getElementById('summary').innerHTML =
+    '<span class="' + (failed ? 'fail' : 'pass') + '">Пройдено: ' + passed + ', провалено: ' + failed + '</span>';
+})();
+</script>
+</body>
+</html>
